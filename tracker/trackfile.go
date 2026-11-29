@@ -1,100 +1,239 @@
 package tracker
 
 import (
+	"errors"
 	"fmt"
 	"gtrack-cli/uplink/protocol/headers/category"
 	"gtrack-cli/uplink/protocol/headers/types"
-	"log"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/BurntSushi/toml"
 )
 
-var remoteMap map[string][]string
-
-func AddRemote(remote, trackerPath string) {
-	if !isConnValid(remote) {
-		errStr := "err: connection string is not valid"
-		fmt.Println(errStr)
-		log.Fatalln(errStr)
+// Checks whether remote name is correct and adds it
+func AddRemote(remote, trackerPath string) (bool, error) {
+	if !probeRemote(remote) {
+		return false, fmt.Errorf("err: connection string is not valid")
 	}
-	_, err := toml.DecodeFile(trackerPath, &remoteMap)
+
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
 	if err != nil {
-		fmt.Println("err: couldn't read the tracking file")
-		log.Fatalln(err.Error())
+		return true, err
 	}
 
-	if _, exists := remoteMap[remote]; exists {
-		fmt.Println("err: remote already added")
-		return
+	if _, exists := bufferMap[remote]; exists {
+		return true, fmt.Errorf("err: remote already added")
 	} else {
-		remoteMap[remote] = nil
+		bufferMap[remote] = nil
 		file, err := os.Create(trackerPath)
 		if err != nil {
-			fmt.Println("err: Couldn't open the tracking file")
-			log.Fatalln("err:", err.Error())
+			return true, fmt.Errorf("err: Couldn't open the tracking file: %w\n", err)
 		}
 		defer file.Close()
 
 		encoder := toml.NewEncoder(file)
-		err = encoder.Encode(remoteMap)
+		err = encoder.Encode(bufferMap)
 		if err != nil {
-			fmt.Println("err: Couldn't encode data to toml and write")
-			log.Fatalln("err:", err.Error())
+			return true, fmt.Errorf("err: Couldn't encode data to toml and write: %w\n", err)
 		}
 	}
+	return true, nil
 }
 
-func RemoveRemote(remote, trackerPath string) {
-	_, err := toml.DecodeFile(trackerPath, &remoteMap)
+// Removes a server key with all its values
+func RemoveRemote(remote, trackerPath string) error {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
 	if err != nil {
-		fmt.Println("err: couldn't read the tracking file")
-		log.Fatalln(err.Error())
+		return err
 	}
-	delete(remoteMap, remote)
+
+	delete(bufferMap, remote)
 	file, err := os.Create(trackerPath)
 	if err != nil {
-		fmt.Println("err: Couldn't open the tracking file")
-		log.Fatalln("err:", err.Error())
+		return fmt.Errorf("err: Couldn't open the tracking file: %w\n", err)
 	}
 	defer file.Close()
 
 	encoder := toml.NewEncoder(file)
-	err = encoder.Encode(remoteMap)
+	err = encoder.Encode(bufferMap)
 	if err != nil {
-		fmt.Println("err: Couldn't encode data to toml and write")
-		log.Fatalln("err:", err.Error())
+		return fmt.Errorf("err: Couldn't encode data to toml and write: %w\n", err)
+	}
+	return nil
+}
+
+// Adds an entry to a server key. If there's no such server, it probes and creates one
+func AddOnce(trackerPath, node, remote string) error {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
+	if err != nil {
+		return err
 	}
 
+	if val, exists := bufferMap[remote]; !exists {
+		isCorrect, err := AddRemote(remote, trackerPath)
+		if err != nil {
+			return err
+		}
+		if !isCorrect {
+			return fmt.Errorf("err: connection string is not valid")
+		}
+
+	} else if val == nil {
+		bufferMap[remote] = make([]string, 0, 1)
+		bufferMap[remote] = append(bufferMap[remote], node)
+		slices.Sort(bufferMap[remote])
+	} else {
+		bufferMap[remote] = append(bufferMap[remote], node)
+		slices.Sort(bufferMap[remote])
+	}
+
+	file, err := os.Create(trackerPath)
+	if err != nil {
+		return fmt.Errorf("err: couldn't create the tracking file: %w\n", err)
+	}
+	defer file.Close()
+
+	encoder := toml.NewEncoder(file)
+	err = encoder.Encode(bufferMap)
+	if err != nil {
+		return fmt.Errorf("err: Couldn't encode data to toml and write: %w\n", err)
+	}
+	return nil
 }
 
-func AddOnce(trackerPath, contentPath string) (err error) {
+// Removes a single entry from a single remote
+func RemoveOnce(trackerPath, remote, node string) error {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
+	if err != nil {
+		return err
+	}
 
+	if _, exists := bufferMap[remote]; exists {
+		n, isFound := slices.BinarySearch(bufferMap[remote], node)
+		if isFound {
+			formattedSl := slices.Delete(bufferMap[remote], n, n)
+			bufferMap[remote] = formattedSl
+		}
+	} else {
+		fmt.Printf("warn: nothing to remove from remote from remote: %s", remote)
+	}
+	return nil
 }
 
-func RemoveOnce(trackerPath, contentPath string) (err error) {
-
+// Get all entries per a single remote
+func GetFor(trackerPath, remote string) ([]string, error) {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
+	if err != nil {
+		return nil, err
+	}
+	if bufferMap[remote] == nil {
+		err = errors.New("err: remote not found")
+		return nil, fmt.Errorf("%w\n", err)
+	}
+	return bufferMap[remote], nil
 }
 
-func GetFor(trackerPath, remoteName string) []string {
+// Add an entry to all remotes
+func AddToAll(trackerPath, node string) error {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
+	if err != nil {
+		return err
+	}
 
+	for k := range bufferMap {
+		if bufferMap[k] == nil {
+			bufferMap[k] = make([]string, 0, 1)
+		}
+		bufferMap[k] = append(bufferMap[k], node)
+		slices.Sort(bufferMap[k])
+	}
+
+	file, err := os.Create(trackerPath)
+	if err != nil {
+		return fmt.Errorf("err: couldn't create the tracking file: %w\n", err)
+	}
+	defer file.Close()
+
+	encoder := toml.NewEncoder(file)
+	err = encoder.Encode(bufferMap)
+	if err != nil {
+		return fmt.Errorf("err: Couldn't encode data to toml and write: %w\n", err)
+	}
+	return nil
 }
 
-func AddToAll(trackerPath, contentPath string) {
+// Remove a single entry from all remotes
+func RemoveFromAll(trackerPath, node string) error {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
+	if err != nil {
+		return err
+	}
 
+	for k := range bufferMap {
+		if bufferMap[k] == nil {
+			continue
+		}
+		n, isFound := slices.BinarySearch(bufferMap[k], node)
+		if isFound {
+			bufferMap[k] = slices.Delete(bufferMap[k], n, n)
+		}
+	}
+
+	file, err := os.Create(trackerPath)
+	if err != nil {
+		return fmt.Errorf("err: couldn't create the tracking file: %w\n", err)
+	}
+	defer file.Close()
+
+	encoder := toml.NewEncoder(file)
+	err = encoder.Encode(bufferMap)
+	if err != nil {
+		return fmt.Errorf("err: Couldn't encode data to toml and write: %w\n", err)
+	}
+
+	return nil
 }
 
-func RemoveFromAll(contentPath string) {
-
+// Get a full map with all remotes and values
+func GetAll(trackerPath string) (map[string][]string, error) {
+	var bufferMap map[string][]string = make(map[string][]string)
+	err := decodeToml(trackerPath, &bufferMap)
+	if err != nil {
+		return nil, err
+	}
+	return bufferMap, nil
 }
 
-func GetAll(contentPath string) {
-
+func decodeToml(trackerPath string, destMap *map[string][]string) error {
+	for {
+		_, err := toml.DecodeFile(trackerPath, destMap)
+		if err != nil {
+			if !errors.Is(os.ErrNotExist, err) {
+				return fmt.Errorf("err: couldn't read the tracking file: %w\n", err)
+			}
+			file, err := os.Create(trackerPath)
+			if err != nil {
+				return fmt.Errorf("err: couldn't create the tracking file: %w\n", err)
+			}
+			file.Close()
+			continue
+		}
+		break
+	}
+	return nil
 }
 
-func isConnValid(connString string) bool {
+func probeRemote(connString string) bool {
 	if conn, err := net.Dial("tcp", connString); err != nil {
 		return false
 	} else {
